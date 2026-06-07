@@ -16,6 +16,7 @@ import superAdminAssignmentRoutes from './features/superadmin/assignmentRoutes';
 import userAssignmentRoutes from './features/user/userAssignmentRoutes';
 import submissionRoutes from './features/submissions/submissionRoutes';
 
+
 const app: Application = express();
 
 // Middlewares

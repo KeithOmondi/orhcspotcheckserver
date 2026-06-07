@@ -13,7 +13,7 @@ const router = Router();
 
 // All super admin routes require authentication and super_admin role
 router.use(protect);
-router.use(authorize('super_admin'));
+router.use(authorize('super_admin', 'admin'));
 
 router.post('/stations/create', createStation);
 router.get('/stations/get', getStations);

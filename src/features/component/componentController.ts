@@ -43,27 +43,33 @@ const parseJsonField = (value: any) => {
 
 export const getComponents = catchAsync(async (req: Request, res: Response) => {
   const currentUser = req.user as TokenPayload;
-  const { section } = req.query;
+  const { section, station_id } = req.query;
 
   if (currentUser.role !== 'super_admin' && currentUser.role !== 'admin') {
     throw new AppError('Unauthorized to view inspection components', 403);
   }
 
-  let query = 'SELECT id, name, section, form_json, created_at, updated_at FROM components';
-  const params: string[] = [];
+  const conditions: string[] = [];
+  const params: (string | number)[] = [];
+
   if (section) {
-    query += ' WHERE section = $1';
+    conditions.push(`section = $${params.length + 1}`);
     params.push(section as string);
   }
+
+  if (station_id) {
+    conditions.push(`station_id = $${params.length + 1}`);
+    params.push(parseInt(station_id as string, 10));
+  }
+
+  let query = 'SELECT id, name, section, form_json, created_at, updated_at FROM components';
+  if (conditions.length) query += ' WHERE ' + conditions.join(' AND ');
   query += ' ORDER BY id';
 
   const result = await pool.query(query, params);
-  
-  // Parse form_json for each component
   const components = result.rows.map(parseComponent);
-  
+
   console.log(`📦 Retrieved ${components.length} components`);
-  
   res.json({ success: true, components });
 });
 

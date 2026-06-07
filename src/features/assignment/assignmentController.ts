@@ -69,7 +69,7 @@ export const assignComponent = catchAsync(async (req: Request, res: Response) =>
 
 export const getAssignments = catchAsync(async (req: Request, res: Response) => {
   const currentUser = req.user as TokenPayload;
-  const { user_id, component_id, status } = req.query;
+  const { user_id, component_id, status, station_id } = req.query;  // ← add station_id
 
   let query = `
     SELECT a.*,
@@ -95,6 +95,12 @@ export const getAssignments = catchAsync(async (req: Request, res: Response) => 
     params.push(stationId);
   } else if (currentUser.role !== 'super_admin') {
     throw new AppError('Unauthorized to view assignments', 403);
+  }
+
+  // ← super_admin can filter by station_id explicitly
+  if (station_id && currentUser.role === 'super_admin') {
+    conditions.push(`u.station_id = $${params.length + 1}`);
+    params.push(parseInt(station_id as string, 10));
   }
 
   if (user_id) {
