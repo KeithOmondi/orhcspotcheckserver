@@ -14,18 +14,20 @@ const toNumber = (id: string | number | null | undefined): number | null => {
 // ────────────────────────────────────────────────────────────
 // GET /teams
 // ────────────────────────────────────────────────────────────
+// ────────────────────────────────────────────────────────────
+// GET /teams
+// ────────────────────────────────────────────────────────────
 export const getTeams = catchAsync(async (req: Request, res: Response) => {
   const currentUser = req.user as TokenPayload;
 
   console.log('=== getTeams Debug ===');
   console.log('Current user role:', currentUser.role);
-  console.log('Current user station_id:', currentUser.station_id);
+  console.log('Current user station_ids:', currentUser.station_ids);
 
   let query = `
     SELECT
       t.id,
       t.name,
-      t.station_id,
       t.created_at,
       t.updated_at,
       COALESCE(
@@ -43,26 +45,18 @@ export const getTeams = catchAsync(async (req: Request, res: Response) => {
     LEFT JOIN team_members tm ON t.id = tm.team_id
     LEFT JOIN users u         ON tm.user_id = u.id
   `;
-  const params: (number | null)[] = [];
 
-  if (currentUser.role === 'admin') {
-    console.log('Entered admin block');
-    const stationId = toNumber(currentUser.station_id);
-    console.log('Parsed stationId:', stationId);
-    
-    if (stationId === null) {
-      console.log('❌ stationId is NULL - returning empty array!');
-      return res.json({ success: true, teams: [] });
-    }
-    console.log('✅ Adding station_id filter:', stationId);
-    query += ' WHERE t.station_id = $1';
-    params.push(stationId);
-  } else if (currentUser.role !== 'super_admin') {
-    console.log('❌ Unauthorized - role is not admin or super_admin:', currentUser.role);
+  const params: any[] = [];
+
+  // For admin: no filter – return all teams
+  // For super_admin: also no filter – return all teams
+  if (currentUser.role !== 'admin' && currentUser.role !== 'super_admin') {
     throw new AppError('Unauthorized to view teams', 403);
-  } else {
-    console.log('✅ User is super_admin - no station filter');
   }
+
+  // Optional: if you want to restrict teams to those created by the admin or with members from their stations,
+  // you could add a condition, but for a mobile team that moves between courts, showing all teams is simpler.
+  // The station check will still happen when adding members.
 
   query += ' GROUP BY t.id ORDER BY t.created_at DESC';
 
@@ -76,84 +70,47 @@ export const getTeams = catchAsync(async (req: Request, res: Response) => {
 });
 
 // ────────────────────────────────────────────────────────────
-// POST /teams
+// POST /teams – No station required
 // ────────────────────────────────────────────────────────────
 export const createTeam = catchAsync(async (req: Request, res: Response) => {
-  const { name, station_id } = req.body;
+  const { name } = req.body;
   const currentUser = req.user as TokenPayload;
 
   console.log('═══════════════════════════════════════════════════');
   console.log('🚀 CREATE TEAM REQUEST RECEIVED');
   console.log('═══════════════════════════════════════════════════');
-  console.log('📋 Request body:', JSON.stringify({ name, station_id }, null, 2));
+  console.log('📋 Request body:', JSON.stringify({ name }, null, 2));
   console.log('👤 Current user (from token):', {
     id: currentUser.id,
     email: currentUser.email,
     role: currentUser.role,
-    station_id: currentUser.station_id,
-    hasStationId: typeof currentUser.station_id !== 'undefined',
-    stationIdType: typeof currentUser.station_id,
-    stationIdValue: currentUser.station_id
+    station_ids: currentUser.station_ids,
   });
-  console.log('🔑 Full token payload:', JSON.stringify(currentUser, null, 2));
 
   const teamName = name?.trim() || 'Unnamed Team';
   console.log('📝 Team name:', teamName);
 
-  let targetStationId: number | null = toNumber(station_id);
-  const currentUserStationId = toNumber(currentUser.station_id);
-  
-  console.log('🔄 Converted values:', {
-    targetStationId_from_request: targetStationId,
-    currentUserStationId_from_token: currentUserStationId,
-    requestStationIdProvided: station_id !== undefined
-  });
-
-  if (currentUser.role === 'admin') {
-    console.log('👑 User role: ADMIN');
-    console.log('🔍 Checking admin station_id configuration...');
-    
-    if (currentUserStationId === null) {
-      console.error('❌ ADMIN STATION_ID IS NULL OR UNDEFINED');
-      console.error('📊 Debug info:', {
-        originalStationId: currentUser.station_id,
-        convertedStationId: currentUserStationId,
-        stationIdExists: typeof currentUser.station_id !== 'undefined',
-        stationIdValue: currentUser.station_id
-      });
-      throw new AppError('Admin station_id is not configured. Please contact super administrator.', 403);
-    }
-    
-    console.log('✅ Admin station_id is configured:', currentUserStationId);
-    
-    if (targetStationId !== null && targetStationId !== currentUserStationId) {
-      console.warn('⚠️ Station ID mismatch:', {
-        requested: targetStationId,
-        adminStation: currentUserStationId
-      });
-      throw new AppError('Admin can only create teams within their own station', 403);
-    }
-    
-    targetStationId = currentUserStationId;
-    console.log('🎯 Setting targetStationId to admin\'s station:', targetStationId);
-  } else if (currentUser.role !== 'super_admin') {
+  if (currentUser.role !== 'admin' && currentUser.role !== 'super_admin') {
     console.error('❌ Unauthorized role:', currentUser.role);
     throw new AppError('Only super_admin or admin can create teams', 403);
-  } else {
-    console.log('👑 User role: SUPER_ADMIN');
-    console.log('🎯 Creating team with station_id:', targetStationId);
   }
 
-  console.log('💾 Preparing to insert team into database:', {
-    name: teamName,
-    station_id: targetStationId
-  });
+  // Admin must have at least one station assigned (to be able to add members later)
+  if (currentUser.role === 'admin') {
+    const adminStationIds = currentUser.station_ids ?? [];
+    if (adminStationIds.length === 0) {
+      throw new AppError('Admin has no stations configured. Please contact super administrator.', 403);
+    }
+    console.log('✅ Admin has stations, team can be created station‑agnostic.');
+  }
+
+  console.log('💾 Preparing to insert team into database (station_id = NULL)');
 
   const { rows } = await pool.query(
     `INSERT INTO teams (name, station_id)
-     VALUES ($1, $2)
+     VALUES ($1, NULL)
      RETURNING id, name, station_id, created_at, updated_at`,
-    [teamName, targetStationId],
+    [teamName],
   );
 
   console.log('✅ Team successfully created in database:', rows[0]);
@@ -163,7 +120,7 @@ export const createTeam = catchAsync(async (req: Request, res: Response) => {
 });
 
 // ────────────────────────────────────────────────────────────
-// POST /teams/members
+// POST /teams/members – Station check only on user, not on team
 // ────────────────────────────────────────────────────────────
 export const addTeamMember = catchAsync(async (req: Request, res: Response) => {
   const { team_id, user_id, is_team_lead } = req.body;
@@ -171,7 +128,7 @@ export const addTeamMember = catchAsync(async (req: Request, res: Response) => {
 
   console.log('=== addTeamMember Debug ===');
   console.log('Current user role:', currentUser.role);
-  console.log('Current user station_id:', currentUser.station_id);
+  console.log('Current user station_ids:', currentUser.station_ids);
   console.log('Request:', { team_id, user_id, is_team_lead });
 
   const teamIdNum = toNumber(team_id);
@@ -185,16 +142,14 @@ export const addTeamMember = catchAsync(async (req: Request, res: Response) => {
   try {
     await client.query('BEGIN');
 
-    // Verify team exists
+    // Verify team exists (no station check)
     const teamResult = await client.query(
-      'SELECT station_id FROM teams WHERE id = $1',
+      'SELECT id FROM teams WHERE id = $1',
       [teamIdNum],
     );
     if (!teamResult.rows.length) throw new AppError('Team not found', 404);
-    const teamStationId = teamResult.rows[0].station_id;
-    console.log('Team station_id:', teamStationId);
 
-    // Verify user exists
+    // Verify user exists and get its station_id
     const userResult = await client.query(
       'SELECT station_id FROM users WHERE id = $1',
       [userIdNum],
@@ -205,18 +160,16 @@ export const addTeamMember = catchAsync(async (req: Request, res: Response) => {
 
     // Station boundary check for admin
     if (currentUser.role === 'admin') {
-      const currentUserStationId = toNumber(currentUser.station_id);
-      console.log('Admin station_id:', currentUserStationId);
+      const adminStationIds = currentUser.station_ids ?? [];
+      console.log('Admin station_ids:', adminStationIds);
       
-      if (currentUserStationId === null) {
-        throw new AppError('Admin station_id is not configured', 403);
+      if (adminStationIds.length === 0) {
+        throw new AppError('Admin has no stations configured', 403);
       }
-      if (
-        teamStationId !== currentUserStationId ||
-        userStationId !== currentUserStationId
-      ) {
+      
+      if (!adminStationIds.includes(userStationId)) {
         throw new AppError(
-          'Admin can only add members to teams within their own station',
+          'Admin can only add members whose station is within their assigned courts',
           403,
         );
       }
@@ -261,14 +214,14 @@ export const addTeamMember = catchAsync(async (req: Request, res: Response) => {
 });
 
 // ────────────────────────────────────────────────────────────
-// DELETE /teams/:team_id/members/:user_id
+// DELETE /teams/:team_id/members/:user_id – No team station check
 // ────────────────────────────────────────────────────────────
 export const removeTeamMember = catchAsync(async (req: Request, res: Response) => {
   const currentUser = req.user as TokenPayload;
 
   console.log('=== removeTeamMember Debug ===');
   console.log('Current user role:', currentUser.role);
-  console.log('Current user station_id:', currentUser.station_id);
+  console.log('Current user station_ids:', currentUser.station_ids);
   console.log('Request params:', req.params);
 
   const rawTeamId = Array.isArray(req.params.team_id) ? req.params.team_id[0] : req.params.team_id;
@@ -281,14 +234,14 @@ export const removeTeamMember = catchAsync(async (req: Request, res: Response) =
     throw new AppError('Invalid team_id or user_id', 400);
   }
 
+  // Verify team exists
   const teamResult = await pool.query(
-    'SELECT station_id FROM teams WHERE id = $1',
+    'SELECT id FROM teams WHERE id = $1',
     [teamIdNum],
   );
   if (!teamResult.rows.length) throw new AppError('Team not found', 404);
-  const teamStationId = teamResult.rows[0].station_id;
-  console.log('Team station_id:', teamStationId);
 
+  // Verify user exists and get its station_id
   const userResult = await pool.query(
     'SELECT station_id FROM users WHERE id = $1',
     [userIdNum],
@@ -298,18 +251,16 @@ export const removeTeamMember = catchAsync(async (req: Request, res: Response) =
   console.log('User station_id:', userStationId);
 
   if (currentUser.role === 'admin') {
-    const currentUserStationId = toNumber(currentUser.station_id);
-    console.log('Admin station_id:', currentUserStationId);
+    const adminStationIds = currentUser.station_ids ?? [];
+    console.log('Admin station_ids:', adminStationIds);
     
-    if (currentUserStationId === null) {
-      throw new AppError('Admin station_id is not configured', 403);
+    if (adminStationIds.length === 0) {
+      throw new AppError('Admin has no stations configured', 403);
     }
-    if (
-      teamStationId !== currentUserStationId ||
-      userStationId !== currentUserStationId
-    ) {
+    
+    if (!adminStationIds.includes(userStationId)) {
       throw new AppError(
-        'Admin can only remove members from teams within their own station',
+        'Admin can only remove members whose station is within their assigned courts',
         403,
       );
     }
