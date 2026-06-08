@@ -11,16 +11,16 @@ const toNumber = (id: string | number | null | undefined): number | null => {
   return isNaN(n) ? null : n;
 };
 
-// ─── Helper: get admin's station IDs from junction table ─────────────────────
+// ─── Helper: get admin's station IDs from token (or fallback to DB)
 const getAdminStationIds = async (adminId: string | number): Promise<number[]> => {
   const { rows } = await pool.query(
-    'SELECT station_id FROM admin_stations WHERE admin_id = $1',
+    'SELECT station_id FROM admin_stations WHERE admin_id = $1 ORDER BY station_id',
     [adminId]
   );
   return rows.map((r: { station_id: number }) => r.station_id);
 };
 
-// ─── Helper: verify admin has access to a given station ──────────────────────
+// ─── Helper: verify admin has access to a given station
 const adminOwnsStation = async (adminId: string | number, stationId: number): Promise<boolean> => {
   const { rows } = await pool.query(
     'SELECT 1 FROM admin_stations WHERE admin_id = $1 AND station_id = $2',
@@ -46,11 +46,11 @@ export const getUsers = catchAsync(async (req: Request, res: Response) => {
   `;
 
   if (currentUser.role === 'admin') {
-    const stationIds = await getAdminStationIds(currentUser.id);
+    const stationIds = currentUser.station_ids ?? [];
     if (stationIds.length === 0) {
       return res.json({ success: true, users: [] });
     }
-    params.push(stationIds as unknown as number);
+    params.push(stationIds as unknown as number[]);
     conditions.push(`station_id = ANY($${params.length}::int[])`);
   } else if (currentUser.role !== 'super_admin') {
     throw new AppError('Unauthorized to view users', 403);
@@ -86,9 +86,10 @@ export const getUserById = catchAsync(async (req: Request, res: Response) => {
   const user = rows[0];
 
   if (currentUser.role === 'admin') {
-    if (!user.station_id) throw new AppError('Unauthorized to view this user', 403);
-    const hasAccess = await adminOwnsStation(currentUser.id, user.station_id);
-    if (!hasAccess) throw new AppError('Unauthorized to view this user', 403);
+    const stationIds = currentUser.station_ids ?? [];
+    if (!stationIds.includes(user.station_id)) {
+      throw new AppError('Unauthorized to view this user', 403);
+    }
   } else if (currentUser.role !== 'super_admin') {
     throw new AppError('Unauthorized', 403);
   }
@@ -97,7 +98,7 @@ export const getUserById = catchAsync(async (req: Request, res: Response) => {
 });
 
 // ────────────────────────────────────────────────────────────
-// POST /users  (admin creates a user within one of their stations)
+// POST /users (admin creates a user within one of their stations)
 // ────────────────────────────────────────────────────────────
 export const createUser = catchAsync(async (req: Request, res: Response) => {
   const { email, full_name, role, pj_number, station_id } = req.body;
@@ -118,18 +119,16 @@ export const createUser = catchAsync(async (req: Request, res: Response) => {
   let targetStationId: number | null = toNumber(station_id);
 
   if (currentUser.role === 'admin') {
-    const adminStationIds = await getAdminStationIds(currentUser.id);
+    const adminStationIds = currentUser.station_ids ?? [];
     if (adminStationIds.length === 0) {
       throw new AppError('Admin has no stations configured', 403);
     }
 
     if (targetStationId !== null) {
-      // Validate the requested station belongs to this admin
       if (!adminStationIds.includes(targetStationId)) {
         throw new AppError('Admin can only create users within their assigned stations', 403);
       }
     } else {
-      // Default to first station if none specified
       targetStationId = adminStationIds[0];
     }
   } else if (currentUser.role !== 'super_admin') {
@@ -162,13 +161,13 @@ export const updateUser = catchAsync(async (req: Request, res: Response) => {
     [userId]
   );
   if (!existing.rows.length) throw new AppError('User not found', 404);
-
   const targetUser = existing.rows[0];
 
   if (currentUser.role === 'admin') {
-    if (!targetUser.station_id) throw new AppError('Unauthorized to update this user', 403);
-    const hasAccess = await adminOwnsStation(currentUser.id, targetUser.station_id);
-    if (!hasAccess) throw new AppError('Admin can only update users within their assigned stations', 403);
+    const adminStationIds = currentUser.station_ids ?? [];
+    if (!adminStationIds.includes(targetUser.station_id)) {
+      throw new AppError('Admin can only update users within their assigned stations', 403);
+    }
   } else if (currentUser.role !== 'super_admin') {
     throw new AppError('Unauthorized to update users', 403);
   }
@@ -221,13 +220,13 @@ export const deleteUser = catchAsync(async (req: Request, res: Response) => {
     [userId]
   );
   if (!existing.rows.length) throw new AppError('User not found', 404);
-
   const targetUser = existing.rows[0];
 
   if (currentUser.role === 'admin') {
-    if (!targetUser.station_id) throw new AppError('Unauthorized to delete this user', 403);
-    const hasAccess = await adminOwnsStation(currentUser.id, targetUser.station_id);
-    if (!hasAccess) throw new AppError('Admin can only delete users within their assigned stations', 403);
+    const adminStationIds = currentUser.station_ids ?? [];
+    if (!adminStationIds.includes(targetUser.station_id)) {
+      throw new AppError('Admin can only delete users within their assigned stations', 403);
+    }
   } else if (currentUser.role !== 'super_admin') {
     throw new AppError('Unauthorized to delete users', 403);
   }

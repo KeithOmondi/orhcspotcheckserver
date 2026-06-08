@@ -20,12 +20,17 @@ const parseIdParam = (id: string | string[] | undefined): number => {
 };
 
 // ────────────────────────────────────────────────────────────
-// ASSIGNMENT MANAGEMENT — ADMIN
+// ASSIGNMENT MANAGEMENT — ADMIN (with station_ids support)
 // ────────────────────────────────────────────────────────────
 
 export const assignComponent = catchAsync(async (req: Request, res: Response) => {
   const { component_id, user_id } = req.body;
   const currentUser = req.user as TokenPayload;
+
+  console.log('=== assignComponent Debug ===');
+  console.log('Current user role:', currentUser.role);
+  console.log('Current user station_ids:', currentUser.station_ids);
+  console.log('Request:', { component_id, user_id });
 
   if (!component_id || !user_id) {
     throw new AppError('component_id and user_id are required', 400);
@@ -43,33 +48,45 @@ export const assignComponent = catchAsync(async (req: Request, res: Response) =>
   const userCheck = await pool.query('SELECT id, station_id FROM users WHERE id = $1', [userIdNum]);
   if (userCheck.rows.length === 0) throw new AppError('User not found', 404);
   const userStationId = userCheck.rows[0].station_id;
-
-  const currentUserStationId = toNumber(currentUser.station_id);
+  console.log('Target user station_id:', userStationId);
 
   if (currentUser.role === 'admin') {
-    if (currentUserStationId === null) {
-      throw new AppError('Admin station_id is not set', 403);
+    const adminStationIds = currentUser.station_ids ?? [];
+    if (adminStationIds.length === 0) {
+      console.error('❌ Admin has no stations configured');
+      throw new AppError('Admin has no stations configured', 403);
     }
-    if (userStationId !== currentUserStationId) {
-      throw new AppError('Admin can only assign components to users in their own station', 403);
+    if (!adminStationIds.includes(userStationId)) {
+      console.warn(`⚠️ User station ${userStationId} not in admin's stations:`, adminStationIds);
+      throw new AppError('Admin can only assign components to users in their assigned courts', 403);
     }
+    console.log('✅ Station check passed (using station_ids array)');
   } else if (currentUser.role !== 'super_admin') {
     throw new AppError('Insufficient permissions to assign components', 403);
   }
 
+  const existing = await pool.query(
+    'SELECT id FROM spotcheck_assignments WHERE component_id = $1',
+    [compIdNum]
+  );
+  if (existing.rows.length > 0) {
+    throw new AppError('This component is already assigned. Use update instead.', 409);
+  }
+
   const result = await pool.query(
-    `INSERT INTO spotcheck_assignments (component_id, user_id, assigned_by, status)
-     VALUES ($1, $2, $3, 'pending')
+    `INSERT INTO spotcheck_assignments (component_id, user_id, assigned_by, status, assigned_at)
+     VALUES ($1, $2, $3, 'pending', NOW())
      RETURNING *`,
     [compIdNum, userIdNum, currentUser.id]
   );
 
+  console.log(`✅ Assignment created: component ${compIdNum} -> user ${userIdNum}`);
   res.status(201).json({ success: true, assignment: result.rows[0] });
 });
 
 export const getAssignments = catchAsync(async (req: Request, res: Response) => {
   const currentUser = req.user as TokenPayload;
-  const { user_id, component_id, status, station_id } = req.query;  // ← add station_id
+  const { user_id, component_id, status, station_id } = req.query;
 
   let query = `
     SELECT a.*,
@@ -84,20 +101,19 @@ export const getAssignments = catchAsync(async (req: Request, res: Response) => 
     JOIN users assigned ON a.assigned_by = assigned.id
   `;
   const conditions: string[] = [];
-  const params: (string | number | null)[] = [];
+  const params: any[] = [];
 
   if (currentUser.role === 'admin') {
-    const stationId = toNumber(currentUser.station_id);
-    if (stationId === null) {
+    const adminStationIds = currentUser.station_ids ?? [];
+    if (adminStationIds.length === 0) {
       return res.json({ success: true, assignments: [] });
     }
-    conditions.push(`u.station_id = $${params.length + 1}`);
-    params.push(stationId);
+    conditions.push(`u.station_id = ANY($${params.length + 1}::int[])`);
+    params.push(adminStationIds);
   } else if (currentUser.role !== 'super_admin') {
     throw new AppError('Unauthorized to view assignments', 403);
   }
 
-  // ← super_admin can filter by station_id explicitly
   if (station_id && currentUser.role === 'super_admin') {
     conditions.push(`u.station_id = $${params.length + 1}`);
     params.push(parseInt(station_id as string, 10));
@@ -149,10 +165,11 @@ export const getAssignmentById = catchAsync(async (req: Request, res: Response) 
   if (result.rows.length === 0) throw new AppError('Assignment not found', 404);
 
   const assignment = result.rows[0];
+
   if (currentUser.role === 'admin') {
-    const adminStation = toNumber(currentUser.station_id);
-    const userStation = toNumber(assignment.user_station_id);
-    if (adminStation === null || userStation !== adminStation) {
+    const adminStationIds = currentUser.station_ids ?? [];
+    const userStationId = assignment.user_station_id;
+    if (adminStationIds.length === 0 || !adminStationIds.includes(userStationId)) {
       throw new AppError('Access denied to this assignment', 403);
     }
   } else if (currentUser.role !== 'super_admin') {
@@ -179,8 +196,8 @@ export const updateAssignment = catchAsync(async (req: Request, res: Response) =
   const assignment = assignmentCheck.rows[0];
 
   if (currentUser.role === 'admin') {
-    const adminStation = toNumber(currentUser.station_id);
-    if (adminStation === null || assignment.user_station_id !== adminStation) {
+    const adminStationIds = currentUser.station_ids ?? [];
+    if (adminStationIds.length === 0 || !adminStationIds.includes(assignment.user_station_id)) {
       throw new AppError('Access denied to this assignment', 403);
     }
   } else if (currentUser.role !== 'super_admin') {
@@ -211,11 +228,11 @@ export const updateAssignment = catchAsync(async (req: Request, res: Response) =
     const newUser = await pool.query('SELECT station_id FROM users WHERE id = $1', [newUserId]);
     if (newUser.rows.length === 0) throw new AppError('New user not found', 404);
     const newUserStation = newUser.rows[0].station_id;
-    const currentUserStationId = toNumber(currentUser.station_id);
-    
+
     if (currentUser.role === 'admin') {
-      if (currentUserStationId === null || newUserStation !== currentUserStationId) {
-        throw new AppError('Cannot reassign to user outside your station', 403);
+      const adminStationIds = currentUser.station_ids ?? [];
+      if (adminStationIds.length === 0 || !adminStationIds.includes(newUserStation)) {
+        throw new AppError('Cannot reassign to user outside your assigned courts', 403);
       }
     }
     updates.push(`user_id = $${paramCounter++}`);
@@ -259,8 +276,8 @@ export const deleteAssignment = catchAsync(async (req: Request, res: Response) =
   const { station_id: userStationId } = assignmentCheck.rows[0];
 
   if (currentUser.role === 'admin') {
-    const adminStation = toNumber(currentUser.station_id);
-    if (adminStation === null || userStationId !== adminStation) {
+    const adminStationIds = currentUser.station_ids ?? [];
+    if (adminStationIds.length === 0 || !adminStationIds.includes(userStationId)) {
       throw new AppError('Access denied', 403);
     }
   } else if (currentUser.role !== 'super_admin') {
@@ -273,6 +290,7 @@ export const deleteAssignment = catchAsync(async (req: Request, res: Response) =
 
 // ────────────────────────────────────────────────────────────
 // ASSIGNMENT MANAGEMENT — USER (field inspector)
+// These remain unchanged because they only concern the logged‑in user.
 // ────────────────────────────────────────────────────────────
 
 export const getMyAssignments = catchAsync(async (req: Request, res: Response) => {

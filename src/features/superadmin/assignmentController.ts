@@ -1,8 +1,9 @@
-// src/features/super-admin/controllers/assignmentController.ts
+// src/features/assignment/assignmentController.ts
 import { Request, Response } from 'express';
 import { AppError } from '../../utils/AppError';
 import { catchAsync } from '../../utils/catchAsync';
 import { pool } from '../../config/db';
+import { TokenPayload } from '../../utils/sendToken';
 
 const toNumber = (id: string | number | null | undefined): number | null => {
   if (id === null || id === undefined) return null;
@@ -19,14 +20,164 @@ const parseIdParam = (id: string | string[] | undefined): number => {
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ASSIGNMENT MANAGEMENT (SUPER ADMIN - READ ONLY)
+// HELPER – station access validation for admin (used only in delete)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/**
- * Get all assignments across all stations (super admin view)
- * Can filter by station, user, component, status
- */
+const canManageAssignment = async (currentUser: TokenPayload, assignmentId: number): Promise<boolean> => {
+  if (currentUser.role === 'super_admin') return true;
+  if (currentUser.role !== 'admin') return false;
+
+  const assignmentRes = await pool.query(
+    `SELECT a.user_id, u.station_id
+     FROM spotcheck_assignments a
+     JOIN users u ON a.user_id = u.id
+     WHERE a.id = $1`,
+    [assignmentId]
+  );
+  if (assignmentRes.rows.length === 0) return false;
+  const userStationId = assignmentRes.rows[0].station_id;
+  if (userStationId === null) return false;
+  const adminStationIds = currentUser.station_ids ?? [];
+  return adminStationIds.includes(userStationId);
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ASSIGNMENT CRUD (for both super_admin and admin)
+// ─────────────────────────────────────────────────────────────────────────────
+
+export const createAssignment = catchAsync(async (req: Request, res: Response) => {
+  const currentUser = req.user as TokenPayload;
+  const { component_id, user_id } = req.body;
+
+  console.log('=== createAssignment Debug ===');
+  console.log('Current user role:', currentUser.role);
+  console.log('Current user station_ids:', currentUser.station_ids);
+  console.log('Request body:', { component_id, user_id });
+
+  if (!component_id || !user_id) {
+    throw new AppError('component_id and user_id are required', 400);
+  }
+
+  const componentIdNum = toNumber(component_id);
+  const userIdNum = toNumber(user_id);
+  if (componentIdNum === null || userIdNum === null) {
+    throw new AppError('Invalid component_id or user_id', 400);
+  }
+
+  const userRes = await pool.query('SELECT id, station_id FROM users WHERE id = $1', [userIdNum]);
+  if (userRes.rows.length === 0) throw new AppError('User not found', 404);
+  const userStationId = userRes.rows[0].station_id;
+
+  console.log('Target user station_id:', userStationId);
+
+  if (currentUser.role === 'admin') {
+    const adminStationIds = currentUser.station_ids ?? [];
+    console.log('Admin station_ids from token:', adminStationIds);
+    if (adminStationIds.length === 0) {
+      console.error('❌ Admin has no stations configured (station_ids empty)');
+      throw new AppError('Admin has no stations configured', 403);
+    }
+    if (!adminStationIds.includes(userStationId)) {
+      console.warn(`⚠️ User station ${userStationId} not in admin's stations:`, adminStationIds);
+      throw new AppError('You can only assign to users from your assigned courts', 403);
+    }
+    console.log('✅ Station check passed');
+  } else if (currentUser.role !== 'super_admin') {
+    throw new AppError('Only super_admin or admin can create assignments', 403);
+  }
+
+  const compRes = await pool.query('SELECT id FROM components WHERE id = $1', [componentIdNum]);
+  if (compRes.rows.length === 0) throw new AppError('Component not found', 404);
+
+  const existing = await pool.query(
+    'SELECT id FROM spotcheck_assignments WHERE component_id = $1',
+    [componentIdNum]
+  );
+  if (existing.rows.length > 0) {
+    throw new AppError('This component is already assigned to a user. Update instead.', 409);
+  }
+
+  const result = await pool.query(
+    `INSERT INTO spotcheck_assignments (component_id, user_id, assigned_by, status, assigned_at)
+     VALUES ($1, $2, $3, 'pending', NOW())
+     RETURNING id, component_id, user_id, assigned_by, status, assigned_at`,
+    [componentIdNum, userIdNum, currentUser.id]
+  );
+
+  console.log(`✅ Assignment created: component ${componentIdNum} -> user ${userIdNum} by ${currentUser.role}`);
+  res.status(201).json({ success: true, assignment: result.rows[0] });
+});
+export const updateAssignment = catchAsync(async (req: Request, res: Response) => {
+  const currentUser = req.user as TokenPayload;
+  const { id } = req.params;
+  const { user_id } = req.body;
+
+  const assignmentId = parseIdParam(id);
+  if (!user_id) throw new AppError('user_id is required', 400);
+
+  const newUserId = toNumber(user_id);
+  if (newUserId === null) throw new AppError('Invalid user_id', 400);
+
+  const existingRes = await pool.query(
+    `SELECT a.id, a.component_id, u.station_id
+     FROM spotcheck_assignments a
+     JOIN users u ON a.user_id = u.id
+     WHERE a.id = $1`,
+    [assignmentId]
+  );
+  if (existingRes.rows.length === 0) throw new AppError('Assignment not found', 404);
+
+  if (currentUser.role === 'admin') {
+    const adminStationIds = currentUser.station_ids ?? [];
+    if (adminStationIds.length === 0) throw new AppError('Admin has no stations configured', 403);
+
+    const newUserRes = await pool.query('SELECT station_id FROM users WHERE id = $1', [newUserId]);
+    if (newUserRes.rows.length === 0) throw new AppError('New user not found', 404);
+    const newUserStationId = newUserRes.rows[0].station_id;
+    if (!adminStationIds.includes(newUserStationId)) {
+      throw new AppError('You can only assign to users from your assigned courts', 403);
+    }
+  } else if (currentUser.role !== 'super_admin') {
+    throw new AppError('Insufficient permissions', 403);
+  }
+
+  const result = await pool.query(
+    `UPDATE spotcheck_assignments
+     SET user_id = $1, assigned_by = $2, assigned_at = NOW(), status = 'pending'
+     WHERE id = $3
+     RETURNING id, component_id, user_id, assigned_by, status, assigned_at`,
+    [newUserId, currentUser.id, assignmentId]
+  );
+
+  console.log(`✅ Assignment ${assignmentId} updated to user ${newUserId} by ${currentUser.role}`);
+  res.json({ success: true, assignment: result.rows[0] });
+});
+
+export const deleteAssignment = catchAsync(async (req: Request, res: Response) => {
+  const currentUser = req.user as TokenPayload;
+  const { id } = req.params;
+  const assignmentId = parseIdParam(id);
+
+  if (currentUser.role === 'admin') {
+    const allowed = await canManageAssignment(currentUser, assignmentId);
+    if (!allowed) throw new AppError('You cannot delete this assignment', 403);
+  } else if (currentUser.role !== 'super_admin') {
+    throw new AppError('Insufficient permissions', 403);
+  }
+
+  const result = await pool.query('DELETE FROM spotcheck_assignments WHERE id = $1 RETURNING id', [assignmentId]);
+  if (result.rows.length === 0) throw new AppError('Assignment not found', 404);
+
+  console.log(`🗑️ Assignment ${assignmentId} deleted by ${currentUser.role}`);
+  res.json({ success: true, message: 'Assignment deleted successfully' });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// GET ENDPOINTS (with role-based filtering)
+// ─────────────────────────────────────────────────────────────────────────────
+
 export const getAllAssignments = catchAsync(async (req: Request, res: Response) => {
+  const currentUser = req.user as TokenPayload;
   const { station_id, user_id, component_id, status } = req.query;
 
   let query = `
@@ -55,9 +206,20 @@ export const getAllAssignments = catchAsync(async (req: Request, res: Response) 
     JOIN stations s ON u.station_id = s.id
     JOIN users assigned ON a.assigned_by = assigned.id
   `;
-  
+
   const conditions: string[] = [];
-  const params: (string | number | null)[] = [];
+  const params: any[] = [];
+
+  if (currentUser.role === 'admin') {
+    const adminStationIds = currentUser.station_ids ?? [];
+    if (adminStationIds.length === 0) {
+      return res.json({ success: true, assignments: [] });
+    }
+    conditions.push(`u.station_id = ANY($${params.length + 1}::int[])`);
+    params.push(adminStationIds);
+  } else if (currentUser.role !== 'super_admin') {
+    throw new AppError('Unauthorized to view assignments', 403);
+  }
 
   if (station_id) {
     conditions.push(`u.station_id = $${params.length + 1}`);
@@ -79,19 +241,16 @@ export const getAllAssignments = catchAsync(async (req: Request, res: Response) 
   if (conditions.length) {
     query += ' WHERE ' + conditions.join(' AND ');
   }
-  
+
   query += ' ORDER BY a.assigned_at DESC';
 
   const result = await pool.query(query, params);
-  
-  console.log(`📦 Super Admin: Retrieved ${result.rows.length} assignments across all stations`);
+  console.log(`📦 Retrieved ${result.rows.length} assignments for ${currentUser.role}`);
   res.json({ success: true, assignments: result.rows });
 });
 
-/**
- * Get a single assignment by ID (super admin view)
- */
 export const getAssignmentById = catchAsync(async (req: Request, res: Response) => {
+  const currentUser = req.user as TokenPayload;
   const { id } = req.params;
   const assignmentId = parseIdParam(id);
 
@@ -116,15 +275,21 @@ export const getAssignmentById = catchAsync(async (req: Request, res: Response) 
     JOIN users assigned ON a.assigned_by = assigned.id
     WHERE a.id = $1
   `;
-  
+
   const result = await pool.query(query, [assignmentId]);
-  
-  if (result.rows.length === 0) {
-    throw new AppError('Assignment not found', 404);
-  }
+  if (result.rows.length === 0) throw new AppError('Assignment not found', 404);
 
   const assignment = result.rows[0];
-  // Parse form_json if it's a string
+
+  if (currentUser.role === 'admin') {
+    const adminStationIds = currentUser.station_ids ?? [];
+    if (!adminStationIds.includes(assignment.user_station_id)) {
+      throw new AppError('You do not have permission to view this assignment', 403);
+    }
+  } else if (currentUser.role !== 'super_admin') {
+    throw new AppError('Unauthorized', 403);
+  }
+
   if (assignment.form_json && typeof assignment.form_json === 'string') {
     assignment.form_json = JSON.parse(assignment.form_json);
   }
@@ -132,26 +297,44 @@ export const getAssignmentById = catchAsync(async (req: Request, res: Response) 
   res.json({ success: true, assignment });
 });
 
-/**
- * Get assignment statistics across all stations
- */
 export const getAssignmentStats = catchAsync(async (req: Request, res: Response) => {
-  const statsQuery = `
+  const currentUser = req.user as TokenPayload;
+
+  let statsQuery = `
     SELECT 
       COUNT(*) as total_assignments,
       COUNT(CASE WHEN status = 'pending' THEN 1 END) as pending,
       COUNT(CASE WHEN status = 'in_progress' THEN 1 END) as in_progress,
       COUNT(CASE WHEN status = 'submitted' THEN 1 END) as submitted,
-      COUNT(DISTINCT station_id) as stations_with_assignments,
-      COUNT(DISTINCT user_id) as unique_inspectors
+      COUNT(DISTINCT u.station_id) as stations_with_assignments,
+      COUNT(DISTINCT a.user_id) as unique_inspectors
     FROM spotcheck_assignments a
     JOIN users u ON a.user_id = u.id
   `;
-  
-  const statsResult = await pool.query(statsQuery);
-  
-  // Get assignments by station
-  const byStationQuery = `
+
+  const params: any[] = [];
+
+  if (currentUser.role === 'admin') {
+    const adminStationIds = currentUser.station_ids ?? [];
+    if (adminStationIds.length === 0) {
+      return res.json({
+        success: true,
+        stats: {
+          overview: { total_assignments: 0, pending: 0, in_progress: 0, submitted: 0, stations_with_assignments: 0, unique_inspectors: 0 },
+          byStation: [],
+          timeline: [],
+        },
+      });
+    }
+    statsQuery += ` WHERE u.station_id = ANY($1::int[])`;
+    params.push(adminStationIds);
+  } else if (currentUser.role !== 'super_admin') {
+    throw new AppError('Unauthorized', 403);
+  }
+
+  const statsResult = await pool.query(statsQuery, params);
+
+  let byStationQuery = `
     SELECT 
       s.id,
       s.name,
@@ -163,42 +346,61 @@ export const getAssignmentStats = catchAsync(async (req: Request, res: Response)
     FROM stations s
     LEFT JOIN users u ON u.station_id = s.id
     LEFT JOIN spotcheck_assignments a ON a.user_id = u.id
-    GROUP BY s.id, s.name, s.code
-    ORDER BY total_assignments DESC
   `;
-  
-  const byStationResult = await pool.query(byStationQuery);
-  
-  // Get assignments by status over time (last 30 days)
-  const timelineQuery = `
+  const byStationParams: any[] = [];
+
+  if (currentUser.role === 'admin') {
+    const adminStationIds = currentUser.station_ids ?? [];
+    if (adminStationIds.length > 0) {
+      byStationQuery += ` WHERE s.id = ANY($1::int[])`;
+      byStationParams.push(adminStationIds);
+    } else {
+      byStationQuery += ` WHERE 1=0`;
+    }
+  }
+  byStationQuery += ` GROUP BY s.id, s.name, s.code ORDER BY total_assignments DESC`;
+
+  const byStationResult = await pool.query(byStationQuery, byStationParams);
+
+  let timelineQuery = `
     SELECT 
-      DATE(assigned_at) as date,
+      DATE(a.assigned_at) as date,
       COUNT(*) as total,
-      COUNT(CASE WHEN status = 'submitted' THEN 1 END) as submitted
-    FROM spotcheck_assignments
-    WHERE assigned_at >= NOW() - INTERVAL '30 days'
-    GROUP BY DATE(assigned_at)
-    ORDER BY date DESC
+      COUNT(CASE WHEN a.status = 'submitted' THEN 1 END) as submitted
+    FROM spotcheck_assignments a
+    JOIN users u ON a.user_id = u.id
   `;
-  
-  const timelineResult = await pool.query(timelineQuery);
-  
+  const timelineParams: any[] = [];
+
+  if (currentUser.role === 'admin') {
+    const adminStationIds = currentUser.station_ids ?? [];
+    if (adminStationIds.length > 0) {
+      timelineQuery += ` WHERE u.station_id = ANY($1::int[])`;
+      timelineParams.push(adminStationIds);
+    } else {
+      timelineQuery += ` WHERE 1=0`;
+    }
+  }
+  timelineQuery += ` AND a.assigned_at >= NOW() - INTERVAL '30 days'
+    GROUP BY DATE(a.assigned_at)
+    ORDER BY date DESC`;
+
+  const timelineResult = await pool.query(timelineQuery, timelineParams);
+
   res.json({
     success: true,
     stats: {
-      overview: statsResult.rows[0],
+      overview: statsResult.rows[0] || { total_assignments: 0, pending: 0, in_progress: 0, submitted: 0, stations_with_assignments: 0, unique_inspectors: 0 },
       byStation: byStationResult.rows,
-      timeline: timelineResult.rows
-    }
+      timeline: timelineResult.rows,
+    },
   });
 });
 
-/**
- * Export assignments data (CSV/JSON) for reporting
- */
 export const exportAssignments = catchAsync(async (req: Request, res: Response) => {
+  const currentUser = req.user as TokenPayload;
   const { format = 'json', station_id, status } = req.query;
-  
+
   let query = `
     SELECT 
       a.id,
@@ -220,32 +422,46 @@ export const exportAssignments = catchAsync(async (req: Request, res: Response) 
     JOIN users assigned ON a.assigned_by = assigned.id
     WHERE 1=1
   `;
-  
-  const params: (string | number)[] = [];
+
+  const params: any[] = [];
   let paramCounter = 1;
-  
+
+  if (currentUser.role === 'admin') {
+    const adminStationIds = currentUser.station_ids ?? [];
+    if (adminStationIds.length === 0) {
+      return res.json({ success: true, data: [] });
+    }
+    query += ` AND s.id = ANY($${paramCounter++}::int[])`;
+    params.push(adminStationIds);
+  } else if (currentUser.role !== 'super_admin') {
+    throw new AppError('Unauthorized', 403);
+  }
+
   if (station_id) {
     query += ` AND s.id = $${paramCounter++}`;
-    params.push(station_id as string);
+    params.push(parseIdParam(station_id as string));
   }
   if (status) {
     query += ` AND a.status = $${paramCounter++}`;
     params.push(status as string);
   }
-  
+
   query += ` ORDER BY a.assigned_at DESC`;
-  
+
   const result = await pool.query(query, params);
-  
+
   if (format === 'csv') {
-    // Return as CSV
-    const csvRows = result.rows.map(row => Object.values(row).join(','));
-    const csv = [Object.keys(result.rows[0] || {}).join(','), ...csvRows].join('\n');
+    const rows = result.rows;
+    if (rows.length === 0) {
+      return res.send('No data');
+    }
+    const headers = Object.keys(rows[0]);
+    const csvRows = rows.map(row => headers.map(h => JSON.stringify(row[h])).join(','));
+    const csv = [headers.join(','), ...csvRows].join('\n');
     res.setHeader('Content-Type', 'text/csv');
     res.setHeader('Content-Disposition', 'attachment; filename=assignments_export.csv');
     return res.send(csv);
   }
-  
-  // Default: JSON
+
   res.json({ success: true, data: result.rows });
 });
