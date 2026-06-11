@@ -3,6 +3,7 @@ import { Request, Response } from 'express';
 import { catchAsync } from '../../utils/catchAsync';
 import { AppError } from '../../utils/AppError';
 import { pool } from '../../config/db';
+import { TokenPayload } from '../../utils/sendToken';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Station Management
@@ -100,3 +101,4 @@ export const deleteStation = catchAsync(async (req: Request, res: Response) => {
   console.log(`🗑️ Station deleted: ID ${id}`);
   res.status(204).send();
 });
+

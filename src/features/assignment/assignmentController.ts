@@ -431,3 +431,5 @@ export const submitMyAssignment = catchAsync(async (req: Request, res: Response)
 
   res.json({ success: true, assignment: result.rows[0] });
 });
+
+

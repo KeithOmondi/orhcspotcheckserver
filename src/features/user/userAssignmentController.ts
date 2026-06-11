@@ -417,3 +417,24 @@ export const getAssignmentSummary = catchAsync(async (req: Request, res: Respons
 
   res.json({ success: true, summary: result.rows[0] });
 });
+
+
+export const getMyStation = catchAsync(async (req: Request, res: Response) => {
+  const user = req.user as TokenPayload;
+  console.log('getMyStation → req.user:', JSON.stringify(user, null, 2));
+
+  const stationId = user?.station_id;
+  console.log('getMyStation → stationId:', stationId, typeof stationId);
+
+  if (!stationId) {
+    return res.status(200).json({ station: null });
+  }
+
+  const result = await pool.query(
+  'SELECT id, name, code, region, created_at FROM stations WHERE id = $1',
+  [Number(stationId)]
+);
+
+  console.log('getMyStation → query result rows:', result.rows.length);
+  res.status(200).json({ station: result.rows[0] ?? null });
+});

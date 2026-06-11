@@ -7,6 +7,7 @@ import {
   submitAssignment,
   getAssignmentStatus,
   getAssignmentSummary,
+  getMyStation,
 } from './userAssignmentController';
 import { protect } from '../../middlewares/authMiddleware';
 
@@ -22,5 +23,6 @@ router.get('/assignments/:id', getMyAssignmentById);
 router.get('/assignments/:id/status', getAssignmentStatus);
 router.patch('/assignments/:id/save', saveAssignmentDraft);
 router.post('/assignments/:id/submit', submitAssignment);
+router.get('/station', getMyStation);
 
 export default router;
